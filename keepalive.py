@@ -5,7 +5,7 @@ CT8 (panel.ct8.pl) 保活脚本
 - panel.ct8.pl 是标准 Django 应用（nginx + Phusion Passenger），登录表单没有验证码、
   没有 Cloudflare 挑战，纯 HTTP POST 即可完成登录，不需要浏览器模拟。
 - 支持多账号（通过环境变量 ACCOUNTS 传入 JSON 数组）
-- 登录结果通过 Telegram Bot 推送
+- 登录结果 + 面板显示的到期日期，一起通过 Telegram Bot 推送
 - 仅依赖 Python 标准库，不需要 pip install 任何东西
 
 环境变量：
@@ -30,6 +30,7 @@ from datetime import datetime, timezone, timedelta
 
 BASE_URL = os.environ.get("BASE_URL", "https://panel.ct8.pl").rstrip("/")
 LOGIN_PATH = "/login/"
+DASHBOARD_PATH = "/"
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
@@ -79,9 +80,35 @@ def extract_csrf_token(html):
     return None
 
 
+def extract_valid_until(html):
+    """
+    从仪表盘页面 HTML 中提取形如：
+      "Valid until February 26, 2027 · in 89 days"
+    这一段提示文字。不依赖具体的 CSS class/标签结构（容错性更高），
+    而是在去除 HTML 标签后的纯文本里，用通用正则搜索 "Valid until ... days" 这段话。
+    找不到就返回 None（不代表失败，只代表没抓到这段提示，不影响登录本身是否成功的判断）。
+    """
+    # 去掉标签，得到纯文本，避免中间夹杂 <span> 等标签打断正则匹配
+    text = re.sub(r"<[^>]+>", " ", html)
+    text = re.sub(r"\s+", " ", text)
+
+    m = re.search(
+        r"Valid until\s+([A-Za-z]+\s+\d{1,2},\s*\d{4})\s*(?:[·\-–]\s*in\s+(\d+)\s+days?)?",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        valid_date = m.group(1).strip()
+        days_left = m.group(2)
+        if days_left:
+            return f"{valid_date}（还剩 {days_left} 天）"
+        return valid_date
+    return None
+
+
 def login_one(account_username, account_secret, remark=""):
     """
-    登录单个 CT8 账号，返回 (success: bool, message: str)
+    登录单个 CT8 账号，返回 (success: bool, message: str, valid_until: str|None)
     account_secret 是该账号的登录口令（由调用方从 ACCOUNTS 配置中取出）
     """
     label = remark or account_username
@@ -105,7 +132,7 @@ def login_one(account_username, account_secret, remark=""):
                     csrf_token = c.value
                     break
         if not csrf_token:
-            return False, f"{label}: 未能获取 csrf token，页面结构可能已变化"
+            return False, f"{label}: 未能获取 csrf token，页面结构可能已变化", None
 
         # 2. POST 登录表单
         form_fields = {
@@ -134,21 +161,38 @@ def login_one(account_username, account_secret, remark=""):
         has_logout_link = "/logout/" in final_html
         has_session_cookie = any(c.name.lower() == "sessionid" for c in cj)
 
-        if (has_logout_link and not has_login_form) or (has_session_cookie and not has_login_form):
-            return True, f"{label}: 登录成功"
+        login_ok = (has_logout_link and not has_login_form) or (has_session_cookie and not has_login_form)
 
-        fail_markers = ["incorrect", "invalid", "错误", "密码不正确", "please enter a correct"]
-        if any(m.lower() in final_html.lower() for m in fail_markers):
-            return False, f"{label}: 登录失败（用户名或密码可能有误）"
+        if not login_ok:
+            fail_markers = ["incorrect", "invalid", "错误", "密码不正确", "please enter a correct"]
+            if any(m.lower() in final_html.lower() for m in fail_markers):
+                return False, f"{label}: 登录失败（用户名或密码可能有误）", None
+            return False, f"{label}: 登录状态未知，请人工确认（最终URL: {final_url}）", None
 
-        return False, f"{label}: 登录状态未知，请人工确认（最终URL: {final_url}）"
+        # 3. 登录成功后，尝试从跳转到的页面（通常已经是仪表盘）里抓取到期日期。
+        #    如果 POST 后返回的页面本身就是仪表盘，直接用 final_html；
+        #    否则再单独请求一次首页。
+        valid_until = extract_valid_until(final_html)
+        if valid_until is None:
+            try:
+                dash_req = urllib.request.Request(
+                    BASE_URL + DASHBOARD_PATH,
+                    headers={"User-Agent": USER_AGENT, "Referer": get_url},
+                )
+                with opener.open(dash_req, timeout=30) as resp:
+                    dash_html = resp.read().decode("utf-8", errors="ignore")
+                valid_until = extract_valid_until(dash_html)
+            except Exception:
+                valid_until = None
+
+        return True, f"{label}: 登录成功", valid_until
 
     except urllib.error.HTTPError as e:
-        return False, f"{label}: HTTP 错误 {e.code} - {e.reason}"
+        return False, f"{label}: HTTP 错误 {e.code} - {e.reason}", None
     except urllib.error.URLError as e:
-        return False, f"{label}: 网络错误 - {e.reason}"
+        return False, f"{label}: 网络错误 - {e.reason}", None
     except Exception as e:
-        return False, f"{label}: 登录异常 - {e}"
+        return False, f"{label}: 登录异常 - {e}", None
 
 
 def send_telegram(text):
@@ -174,18 +218,18 @@ def send_telegram(text):
 
 def main():
     accounts = load_accounts()
-    results = []
+    results = []  # (ok, msg, valid_until)
 
     for acc in accounts:
         acc_username = acc["username"]
-        acc_secret = acc["password"]
+        acc_secret=[REDACTED_PASSWORD]
         remark = acc.get("remark", "")
-        ok, msg = login_one(acc_username, acc_secret, remark)
-        results.append((ok, msg))
-        print(msg)
+        ok, msg, valid_until = login_one(acc_username, acc_secret, remark)
+        results.append((ok, msg, valid_until))
+        print(msg + (f" | 到期信息: {valid_until}" if valid_until else " | 到期信息: 未抓取到"))
         time.sleep(2)  # 避免请求过于密集
 
-    success_count = sum(1 for ok, _ in results if ok)
+    success_count = sum(1 for ok, _, _ in results if ok)
     total = len(results)
 
     lines = [
@@ -194,9 +238,18 @@ def main():
         f"结果：{success_count}/{total} 个账号成功",
         "",
     ]
-    for ok, msg in results:
+    for ok, msg, valid_until in results:
         icon = "✅" if ok else "❌"
-        lines.append(f"{icon} {msg}")
+        line = f"{icon} {msg}"
+        if ok:
+            if valid_until:
+                line += f"\n　　到期：{valid_until}"
+            else:
+                line += "\n　　到期：未抓取到（面板页面结构可能有变化，不影响登录本身）"
+        lines.append(line)
+
+    lines.append("")
+    lines.append("提示：请对比本次与上一次推送中的到期日期，若日期有推后，说明本次保活确实生效。")
 
     report = "\n".join(lines)
     print("\n" + "=" * 40)
