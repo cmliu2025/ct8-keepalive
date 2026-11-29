@@ -119,6 +119,26 @@ def extract_valid_until(html):
     return None
 
 
+def log_page_diagnostics(label, final_url, final_html):
+    """
+    Print signals about the page we actually received, purely to the Actions
+    log (never sent to Telegram). This lets us see WHY "Valid until" failed
+    to match -- e.g. the dashboard might be rendered client-side by JS, in
+    which case a plain HTTP GET would never see that text -- instead of
+    guessing blindly at another regex.
+    """
+    looks_like_spa = ("<script" in final_html.lower()) and (
+        'id="root"' in final_html or 'id="app"' in final_html
+    )
+    print(f"[diag] {label}: final_url={final_url}")
+    print(f"[diag] {label}: response length={len(final_html)} chars")
+    print(f"[diag] {label}: contains 'Valid'={'Valid' in final_html}, "
+          f"contains 'Dashboard'={'Dashboard' in final_html}, "
+          f"looks_like_js_rendered_app={looks_like_spa}")
+    snippet = final_html[:600].replace("\n", " ").replace("\r", " ")
+    print(f"[diag] {label}: first 600 chars of response -> {snippet}")
+
+
 def perform_login(account_username, credential_value, remark=""):
     """
     Logs into a single CT8 account.
@@ -180,7 +200,11 @@ def perform_login(account_username, credential_value, remark=""):
                 return False, f"{label}: login failed (username or password may be wrong)", None
             return False, f"{label}: login state unclear, please check manually (final URL: {final_url})", None
 
+        # Login confirmed via server-side signals (logout link / sessionid cookie).
+        # Now try to read the expiry hint. If the first attempt (the POST
+        # response itself) doesn't contain it, fetch the dashboard explicitly.
         valid_until = extract_valid_until(final_html)
+        dashboard_html = final_html
         if valid_until is None:
             try:
                 dash_req = urllib.request.Request(
@@ -188,10 +212,15 @@ def perform_login(account_username, credential_value, remark=""):
                     headers={"User-Agent": USER_AGENT, "Referer": get_url},
                 )
                 with opener.open(dash_req, timeout=30) as resp:
-                    dash_html = resp.read().decode("utf-8", errors="ignore")
-                valid_until = extract_valid_until(dash_html)
+                    dashboard_html = resp.read().decode("utf-8", errors="ignore")
+                valid_until = extract_valid_until(dashboard_html)
             except Exception:
-                valid_until = None
+                pass
+
+        if valid_until is None:
+            # Diagnostics only run when we failed to capture the expiry text,
+            # and only go to the Actions log -- never to Telegram.
+            log_page_diagnostics(label, final_url, dashboard_html)
 
         return True, f"{label}: login succeeded", valid_until
 
@@ -253,7 +282,7 @@ def main():
             if valid_until:
                 line += f"\n  Expiry: {valid_until}"
             else:
-                line += "\n  Expiry: not captured (page layout may have changed; login itself still succeeded)"
+                line += "\n  Expiry: not captured (see Actions log for diagnostics; login itself still succeeded)"
         lines.append(line)
 
     lines.append("")
