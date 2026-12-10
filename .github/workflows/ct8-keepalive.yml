@@ -2,8 +2,8 @@ name: CT8 Keepalive
 
 on:
   schedule:
-    # 每周五 UTC 05:00 = 北京时间 13:00。CT8 的不活跃停用窗口远大于 7 天，每周一次足够安全。
-    - cron: '0 5 * * 5'
+    # 每周一 UTC 01:00 = 北京时间 9:00。CT8 的不活跃停用窗口远大于 7 天，每周一次足够安全。
+    - cron: '0 1 * * 1'
   workflow_dispatch: {}   # 允许在 Actions 页面手动点击运行，方便测试
 
 permissions:
