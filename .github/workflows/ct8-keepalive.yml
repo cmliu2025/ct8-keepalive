@@ -2,8 +2,8 @@ name: CT8 Keepalive
 
 on:
   schedule:
-    # 每周一 UTC 03:00 = 北京时间 11:00。CT8 的不活跃停用窗口远大于 7 天，每周一次足够安全。
-    - cron: '0 3 * * 1'
+    # 每周五 UTC 05:00 = 北京时间 13:00。CT8 的不活跃停用窗口远大于 7 天，每周一次足够安全。
+    - cron: '0 5 * * 5'
   workflow_dispatch: {}   # 允许在 Actions 页面手动点击运行，方便测试
 
 permissions:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   keepalive:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -26,11 +26,18 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright
+          playwright install --with-deps chromium
+
       - name: Run CT8 keepalive
         env:
           ACCOUNTS: ${{ secrets.ACCOUNTS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          HEADLESS: 'true'
         run: python keepalive.py
 
       - name: Keep repo alive (auto commit)
