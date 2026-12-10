@@ -1,20 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CT8 (panel.ct8.pl) 保活脚本
-- panel.ct8.pl 是标准 Django 应用（nginx + Phusion Passenger），登录表单没有验证码、
-  没有 Cloudflare 挑战，纯 HTTP POST 即可完成登录，不需要浏览器模拟。
-- 支持多账号（通过环境变量 ACCOUNTS 传入 JSON 数组）
-- 登录结果通过 Telegram Bot 推送
-- 仅依赖 Python 标准库，不需要 pip install 任何东西
+CT8 (panel.ct8.pl) keepalive script - Playwright edition
 
-环境变量：
-  ACCOUNTS         必填。JSON 数组字符串，例如：
-                    [{"username":"abc123","password":"pass1","remark":"账号1"},
-                     {"username":"def456","password":"pass2","remark":"账号2"}]
-  TG_BOT_TOKEN     可选。Telegram Bot Token，不填则不推送
-  TG_CHAT_ID       可选。Telegram Chat ID，不填则不推送
-  BASE_URL         可选。默认 https://panel.ct8.pl
+Why Playwright this time:
+- The login POST itself succeeds with plain HTTP (no captcha, no Cloudflare).
+- But after login, the panel redirects to /next/, a small JS page that
+  detects which brand domain (ct8.pl / serv00.com / hostuno.com / ...) you
+  are on and then client-side-redirects to the real dashboard. The actual
+  dashboard, which shows "Valid until <date> - in NN days", is only reached
+  after that JS runs. Plain HTTP requests never execute JS, so they can
+  reach /next/ but never the real dashboard content.
+- A headless browser runs that JS and lands on the real dashboard, so it can
+  read the expiry text directly from the rendered page.
+
+Supports multiple accounts via the ACCOUNTS environment variable (JSON array).
+Login result + the panel's displayed expiry date are both pushed to Telegram.
+
+Environment variables:
+  ACCOUNTS         Required. JSON array string, e.g.:
+                    [{"username":"abc123","login_secret":"pass1","remark":"acct1"},
+                     {"username":"def456","login_secret":"pass2","remark":"acct2"}]
+                    (the key "password" also works as an alias, see load_accounts)
+  TG_BOT_TOKEN     Optional. Telegram Bot Token; skip push if unset
+  TG_CHAT_ID       Optional. Telegram Chat ID; skip push if unset
+  BASE_URL         Optional. Defaults to https://panel.ct8.pl
+  HEADLESS         Optional. Defaults to "true"
 """
 
 import os
@@ -24,15 +35,16 @@ import time
 import re
 import urllib.request
 import urllib.parse
-import urllib.error
-import http.cookiejar
 from datetime import datetime, timezone, timedelta
 
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+
 BASE_URL = os.environ.get("BASE_URL", "https://panel.ct8.pl").rstrip("/")
-LOGIN_PATH = "/login/"
+LOGIN_URL = BASE_URL + "/login/?next=/"
 
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+HEADLESS = os.environ.get("HEADLESS", "true").lower() != "false"
 
 BEIJING_TZ = timezone(timedelta(hours=8))
 
@@ -49,111 +61,122 @@ def now_str():
 def load_accounts():
     raw = os.environ.get("ACCOUNTS", "").strip()
     if not raw:
-        print("[错误] 未设置 ACCOUNTS 环境变量", file=sys.stderr)
+        print("[error] ACCOUNTS environment variable is not set", file=sys.stderr)
         sys.exit(1)
     try:
         accounts = json.loads(raw)
     except json.JSONDecodeError as e:
-        print(f"[错误] ACCOUNTS 不是合法 JSON: {e}", file=sys.stderr)
+        print(f"[error] ACCOUNTS is not valid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(accounts, list) or not accounts:
-        print("[错误] ACCOUNTS 必须是非空数组", file=sys.stderr)
+        print("[error] ACCOUNTS must be a non-empty array", file=sys.stderr)
         sys.exit(1)
-    for i, acc in enumerate(accounts):
-        if "username" not in acc or "password" not in acc:
-            print(f"[错误] 第 {i+1} 个账号缺少 username/password", file=sys.stderr)
+
+    normalized = []
+    for i, entry in enumerate(accounts):
+        uname = entry.get("username")
+        secret_value = entry.get("login_secret")
+        if secret_value is None:
+            secret_value = entry.get("password")
+        if not uname or not secret_value:
+            print(f"[error] entry {i+1} is missing username or login_secret/password", file=sys.stderr)
             sys.exit(1)
-    return accounts
+        normalized.append({
+            "username": uname,
+            "login_secret": secret_value,
+            "remark": entry.get("remark", ""),
+        })
+    return normalized
 
 
-def build_opener():
-    cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-    return opener, cj
-
-
-def extract_csrf_token(html):
-    m = re.search(r"name=['\"]csrfmiddlewaretoken['\"]\s+value=['\"]([^'\"]+)['\"]", html)
+def extract_valid_until(page_text):
+    """
+    Pull a snippet like "Valid until February 26, 2027 - in 89 days" out of
+    the dashboard's visible text. Works on plain text (not HTML), so no tag
+    stripping needed here -- Playwright's inner_text()/content() already give
+    rendered text.
+    """
+    text = re.sub(r"\s+", " ", page_text)
+    m = re.search(
+        r"Valid until\s+([A-Za-z]+\s+\d{1,2},\s*\d{4})\s*(?:[\u00b7\-\u2013]\s*in\s+(\d+)\s+days?)?",
+        text,
+        re.IGNORECASE,
+    )
     if m:
-        return m.group(1)
+        valid_date = m.group(1).strip()
+        days_left = m.group(2)
+        if days_left:
+            return f"{valid_date} ({days_left} days left)"
+        return valid_date
     return None
 
 
-def login_one(account_username, account_secret, remark=""):
+def perform_login(playwright, account_username, credential_value, remark=""):
     """
-    登录单个 CT8 账号，返回 (success: bool, message: str)
-    account_secret 是该账号的登录口令（由调用方从 ACCOUNTS 配置中取出）
+    Logs into a single CT8 account with a real headless browser, following
+    the post-login JS redirect to the actual dashboard.
+    Returns (success: bool, message: str, valid_until: str or None).
     """
     label = remark or account_username
-    opener, cj = build_opener()
-
+    browser = None
     try:
-        # 1. GET 登录页，取 csrf token 和 csrftoken cookie
-        get_url = BASE_URL + LOGIN_PATH + "?next=/"
-        req = urllib.request.Request(
-            get_url,
-            headers={"User-Agent": USER_AGENT, "Referer": BASE_URL},
-        )
-        with opener.open(req, timeout=30) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+        browser = playwright.chromium.launch(headless=HEADLESS)
+        context = browser.new_context(user_agent=USER_AGENT, viewport={"width": 1280, "height": 900})
+        page = context.new_page()
+        page.set_default_timeout(45000)
 
-        csrf_token = extract_csrf_token(html)
-        if not csrf_token:
-            # 兜底：从 cookie 里取
-            for c in cj:
-                if c.name.lower() == "csrftoken":
-                    csrf_token = c.value
-                    break
-        if not csrf_token:
-            return False, f"{label}: 未能获取 csrf token，页面结构可能已变化"
+        page.goto(LOGIN_URL, wait_until="domcontentloaded")
 
-        # 2. POST 登录表单
-        form_fields = {
-            "csrfmiddlewaretoken": csrf_token,
-            "username": account_username,
-            "password": account_secret,
-            "next": "/",
-        }
-        post_data = urllib.parse.urlencode(form_fields).encode()
+        page.fill("input[name='username']", account_username)
+        page.fill("input[name='password']", credential_value)
 
-        post_req = urllib.request.Request(
-            get_url,
-            data=post_data,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Referer": get_url,
-                "Content-Type": "application/x-www-form-urlencoded",
-            },
-            method="POST",
-        )
-        with opener.open(post_req, timeout=30) as resp:
-            final_html = resp.read().decode("utf-8", errors="ignore")
-            final_url = resp.geturl()
+        # Submit by pressing Enter inside the password field rather than
+        # clicking a submit button. The login page turned out to contain two
+        # submit-like elements (one hidden/not interactable), which made a
+        # button click resolve to the wrong one and time out. Enter on the
+        # field submits the surrounding <form> regardless of how many
+        # buttons exist or whether they are visible.
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=30000):
+            page.press("input[name='password']", "Enter")
 
-        has_login_form = "data-login-form" in final_html
-        has_logout_link = "/logout/" in final_html
-        has_session_cookie = any(c.name.lower() == "sessionid" for c in cj)
+        # The panel redirects through /next/ (a brand-detection JS page) before
+        # landing on the real dashboard. Give it time to finish that redirect
+        # and settle on the final page.
+        try:
+            page.wait_for_load_state("networkidle", timeout=20000)
+        except PlaywrightTimeoutError:
+            pass
+        time.sleep(2)
 
-        if (has_logout_link and not has_login_form) or (has_session_cookie and not has_login_form):
-            return True, f"{label}: 登录成功"
+        current_url = page.url
+        body_text = page.inner_text("body")
 
-        fail_markers = ["incorrect", "invalid", "错误", "密码不正确", "please enter a correct"]
-        if any(m.lower() in final_html.lower() for m in fail_markers):
-            return False, f"{label}: 登录失败（用户名或密码可能有误）"
+        has_login_form = page.locator("input[name='password']").count() > 0
+        looks_logged_in = ("/login" not in current_url) and not has_login_form
 
-        return False, f"{label}: 登录状态未知，请人工确认（最终URL: {final_url}）"
+        if not looks_logged_in:
+            context.close()
+            browser.close()
+            return False, f"{label}: login failed or landed on an unexpected page (url: {current_url})", None
 
-    except urllib.error.HTTPError as e:
-        return False, f"{label}: HTTP 错误 {e.code} - {e.reason}"
-    except urllib.error.URLError as e:
-        return False, f"{label}: 网络错误 - {e.reason}"
+        valid_until = extract_valid_until(body_text)
+
+        context.close()
+        browser.close()
+        return True, f"{label}: login succeeded", valid_until
+
     except Exception as e:
-        return False, f"{label}: 登录异常 - {e}"
+        if browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        return False, f"{label}: login exception - {e}", None
 
 
 def send_telegram(text):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        print("[提示] 未配置 TG_BOT_TOKEN / TG_CHAT_ID，跳过 Telegram 推送")
+        print("[info] TG_BOT_TOKEN / TG_CHAT_ID not configured, skipping Telegram push")
         return
 
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
@@ -167,36 +190,46 @@ def send_telegram(text):
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             resp.read()
-        print("[提示] Telegram 推送成功")
+        print("[info] Telegram push sent")
     except Exception as e:
-        print(f"[警告] Telegram 推送失败: {e}", file=sys.stderr)
+        print(f"[warn] Telegram push failed: {e}", file=sys.stderr)
 
 
 def main():
     accounts = load_accounts()
-    results = []
+    results = []  # (ok, msg, valid_until)
 
-    for acc in accounts:
-        acc_username = acc["username"]
-        acc_secret = acc["password"]
-        remark = acc.get("remark", "")
-        ok, msg = login_one(acc_username, acc_secret, remark)
-        results.append((ok, msg))
-        print(msg)
-        time.sleep(2)  # 避免请求过于密集
+    with sync_playwright() as p:
+        for acc in accounts:
+            this_username = acc["username"]
+            this_credential = acc["login_secret"]
+            this_remark = acc["remark"]
+            ok, msg, valid_until = perform_login(p, this_username, this_credential, this_remark)
+            results.append((ok, msg, valid_until))
+            print(msg + (f" | expiry: {valid_until}" if valid_until else " | expiry: not captured"))
+            time.sleep(3)
 
-    success_count = sum(1 for ok, _ in results if ok)
+    success_count = sum(1 for ok, _, _ in results if ok)
     total = len(results)
 
     lines = [
-        "<b>CT8 保活任务完成</b>",
-        f"时间：{now_str()} (UTC+8)",
-        f"结果：{success_count}/{total} 个账号成功",
+        "<b>CT8 keepalive run finished</b>",
+        f"Time: {now_str()} (UTC+8)",
+        f"Result: {success_count}/{total} accounts succeeded",
         "",
     ]
-    for ok, msg in results:
-        icon = "✅" if ok else "❌"
-        lines.append(f"{icon} {msg}")
+    for ok, msg, valid_until in results:
+        icon = "\u2705" if ok else "\u274c"
+        line = f"{icon} {msg}"
+        if ok:
+            if valid_until:
+                line += f"\n  Expiry: {valid_until}"
+            else:
+                line += "\n  Expiry: not captured (dashboard layout may have changed; login itself still succeeded)"
+        lines.append(line)
+
+    lines.append("")
+    lines.append("Tip: compare this expiry date with the previous push. If it moved forward, this run truly renewed the account.")
 
     report = "\n".join(lines)
     print("\n" + "=" * 40)
